@@ -5,15 +5,55 @@ import uuid
 import calendar
 from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response
 from functools import wraps
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
+try:
+    from zoneinfo import ZoneInfo
+    ARGENTINA_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
+except Exception:
+    ARGENTINA_TZ = timezone(timedelta(hours=-3))
+
+def get_argentina_now():
+    """Retorna datetime actual con zona horaria de Argentina (UTC-3)"""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Argentina/Buenos_Aires"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=-3)))
+
+def get_argentina_now_naive():
+    """Retorna datetime ingenuo (sin tzinfo) pero con hora de Argentina para comparar con strings"""
+    return get_argentina_now().replace(tzinfo=None)
+
+def get_argentina_date_str():
+    """Retorna la fecha de hoy en Argentina en formato YYYY-MM-DD"""
+    return get_argentina_now().strftime("%Y-%m-%d")
+
 from werkzeug.security import generate_password_hash, check_password_hash
 from database import get_db_connection, init_db, SECTORS, get_sector_color, get_active_sectors
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "sala_reuniones_piso_2_secret_key_super_segura")
 
-# Iniciar BD si es necesario
-init_db()
+# Inicialización resiliente de BD para evitar bloqueos/reinicios en arranque en frío (Render + Neon)
+_db_initialized = False
+
+def ensure_db_initialized():
+    global _db_initialized
+    if not _db_initialized:
+        try:
+            init_db()
+            _db_initialized = True
+        except Exception as e:
+            app.logger.warning(f"Demora al despertar la base de datos en arranque: {e}")
+
+if not os.environ.get("DATABASE_URL"):
+    ensure_db_initialized()
+
+@app.before_request
+def before_request_db_init():
+    if request.endpoint and request.endpoint != "static":
+        if not (request.endpoint in ("login", "register") and request.method == "GET" and "user_id" not in session):
+            ensure_db_initialized()
 
 # Decoradores de autenticación
 def login_required(f):
@@ -40,14 +80,19 @@ def admin_required(f):
 @app.context_processor
 def inject_global_data():
     current_user = None
+    sectors = []
     if "user_id" in session:
-        conn = get_db_connection()
-        current_user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
-        conn.close()
+        try:
+            conn = get_db_connection()
+            current_user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+            conn.close()
+            sectors = get_active_sectors()
+        except Exception as e:
+            app.logger.warning(f"Error consultando sesión global: {e}")
     return {
         "current_user": current_user,
-        "SECTORS": get_active_sectors(),
-        "now": datetime.now()
+        "SECTORS": sectors,
+        "now": get_argentina_now()
     }
 
 # ----------------- RUTAS DE AUTENTICACIÓN -----------------
@@ -140,7 +185,7 @@ def logout():
 @login_required
 def index():
     conn = get_db_connection()
-    today_str = date.today().strftime("%Y-%m-%d")
+    today_str = get_argentina_date_str()
 
     # Reservas activas de hoy
     todays_reservations = conn.execute('''
@@ -383,11 +428,11 @@ def create_reservation():
         flash("El formato de horario o duración es inválido.", "danger")
         return redirect(url_for("index"))
 
-    # Validar que la primera reserva no sea en el pasado
-    now = datetime.now()
+    # Validar que la primera reserva no sea en el pasado (según horario de Argentina)
+    now_arg = get_argentina_now_naive()
     try:
         res_start_dt = datetime.strptime(f"{date_val} {start_time_val}", "%Y-%m-%d %H:%M")
-        if res_start_dt < now - timedelta(minutes=10):
+        if res_start_dt < now_arg - timedelta(minutes=10):
             flash("No es posible realizar una reserva en una fecha u hora pasada.", "danger")
             return redirect(url_for("index"))
     except ValueError:
@@ -439,7 +484,7 @@ def create_reservation():
         return redirect(url_for("index"))
 
     # Insertar reservas
-    rec_id = f"rec_{int(datetime.now().timestamp())}_{session['user_id']}" if is_recurring else None
+    rec_id = f"rec_{int(get_argentina_now().timestamp())}_{session['user_id']}" if is_recurring else None
     rec_type = recurrence_freq if is_recurring else "none"
 
     for d in dates_to_book:
@@ -622,7 +667,7 @@ def export_csv():
         ])
 
     output = si.getvalue().encode('utf-8-sig')  # BOM utf-8 para compatibilidad perfecta con Excel y Google Sheets
-    filename = f"reservas_sala_piso2_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+    filename = f"reservas_sala_piso2_{get_argentina_now().strftime('%Y%m%d_%H%M')}.csv"
     return Response(
         output,
         mimetype="text/csv",

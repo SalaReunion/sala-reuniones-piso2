@@ -114,10 +114,23 @@ class DBConnection:
 
 def get_db_connection():
     if DATABASE_URL:
+        import time
         import psycopg2
         import psycopg2.extras
-        raw_conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.DictCursor)
-        return DBConnection(raw_conn, is_postgres=True)
+        last_err = None
+        for attempt in range(2):
+            try:
+                raw_conn = psycopg2.connect(
+                    DATABASE_URL,
+                    connect_timeout=15,
+                    cursor_factory=psycopg2.extras.DictCursor
+                )
+                return DBConnection(raw_conn, is_postgres=True)
+            except psycopg2.OperationalError as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(1.5)
+        raise last_err
     else:
         raw_conn = sqlite3.connect(DB_NAME)
         raw_conn.row_factory = sqlite3.Row
